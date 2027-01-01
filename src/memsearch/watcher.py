@@ -2,17 +2,50 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from watchdog.events import FileSystemEvent, FileSystemEventHandler
+from watchdog.events import (
+    FileDeletedEvent,
+    FileModifiedEvent,
+    FileSystemEvent,
+    FileSystemEventHandler,
+)
 from watchdog.observers import Observer
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_DEBOUNCE_MS = 1500
+
+
+class _WatchSession:
+    """Keep pooled async clients on one loop from the initial scan through live edits."""
+
+    def __init__(self) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.lock = threading.Lock()
+
+    def close(self) -> None:
+        # A debounce timer may already be indexing when the observer stops.
+        # Let it finish before closing the loop and the store.
+        with self.lock:
+            try:
+                self.loop.run_until_complete(self._shutdown())
+            finally:
+                self.loop.close()
+
+    async def _shutdown(self) -> None:
+        # Preserve asyncio.run's cleanup if Ctrl+C interrupted the initial scan.
+        pending = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await self.loop.shutdown_asyncgens()
+        await self.loop.shutdown_default_executor()
 
 
 class _MarkdownHandler(FileSystemEventHandler):
@@ -68,6 +101,21 @@ class _MarkdownHandler(FileSystemEventHandler):
         if not event.is_directory and self._is_markdown(event.src_path):
             self._schedule("deleted", event.src_path)
 
+    def on_moved(self, event: FileSystemEvent) -> None:
+        """Report a rename as a delete of the old path and a change to the new one.
+
+        Atomic saves write a temp file and rename it over the target. The
+        destination's ``modified`` event replaces a pending ``deleted`` for
+        that same path, so the file that remains on disk is indexed.
+        """
+        if event.is_directory:
+            return
+        if self._is_markdown(event.src_path):
+            self._schedule("deleted", event.src_path)
+        dest = event.dest_path
+        if dest and self._is_markdown(dest) and self._should_process(dest):
+            self._schedule("modified", dest)
+
     def cancel_all(self) -> None:
         """Cancel all pending debounce timers."""
         with self._lock:
@@ -77,16 +125,38 @@ class _MarkdownHandler(FileSystemEventHandler):
             self._pending.clear()
 
 
+class _SelectedFilesHandler(FileSystemEventHandler):
+    """Forward the events of selected files from a watched parent directory."""
+
+    def __init__(self, handler: _MarkdownHandler, files: set[str]) -> None:
+        self._handler = handler
+        self._files = files
+
+    def dispatch(self, event: FileSystemEvent) -> None:
+        if event.is_directory:
+            return
+        if event.event_type == "moved":
+            # Only the watched side of a rename matters; siblings are not ours.
+            if event.src_path in self._files:
+                self._handler.dispatch(FileDeletedEvent(event.src_path))
+            if event.dest_path in self._files:
+                self._handler.dispatch(FileModifiedEvent(event.dest_path))
+        elif event.src_path in self._files:
+            self._handler.dispatch(event)
+
+
 class FileWatcher:
     """Watch directories for markdown file changes.
 
     Parameters
     ----------
     paths:
-        Directories to watch.
+        Directories or individual files to watch.
     callback:
         Called with ``(event_type, file_path)`` on change.
         ``event_type`` is one of ``"created"``, ``"modified"``, ``"deleted"``.
+        Moves are split into ``"deleted"`` for a markdown source and
+        ``"modified"`` for a markdown destination that passes ``path_filter``.
     debounce_ms:
         Debounce delay in milliseconds.  Multiple events for the same
         file within this window are collapsed into one callback.
@@ -110,10 +180,19 @@ class FileWatcher:
 
     def start(self) -> None:
         """Start watching in a background thread."""
+        directories = [p for p in self._paths if p.is_dir()]
+        for p in directories:
+            self._observer.schedule(self._handler, str(p), recursive=True)
+            logger.info("Watching %s", p)
+
+        # Watchdog watches directories, so a file is watched through its parent.
+        files_by_parent: dict[Path, set[str]] = {}
         for p in self._paths:
-            if p.is_dir():
-                self._observer.schedule(self._handler, str(p), recursive=True)
-                logger.info("Watching %s", p)
+            if p.is_file() and not any(p.is_relative_to(d) for d in directories):
+                files_by_parent.setdefault(p.parent, set()).add(str(p))
+        for parent, files in files_by_parent.items():
+            self._observer.schedule(_SelectedFilesHandler(self._handler, files), str(parent), recursive=False)
+            logger.info("Watching %s", ", ".join(sorted(files)))
         self._observer.start()
 
     def stop(self) -> None:

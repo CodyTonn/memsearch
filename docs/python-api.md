@@ -51,7 +51,7 @@ MemSearch(
 | `milvus_uri` | `str` | `"~/.memsearch/milvus.db"` | Milvus connection URI — local `.db` path for Milvus Lite (Linux/macOS only), `http://host:port` for Milvus Server, or `https://*.zillizcloud.com` for Zilliz Cloud |
 | `milvus_token` | `str \| None` | `None` | Auth token for Milvus Server or Zilliz Cloud |
 | `collection` | `str` | `"memsearch_chunks"` | Milvus collection name. Use different names to isolate agents sharing the same backend |
-| `max_chunk_size` | `int` | `1500` | Maximum chunk size in characters |
+| `max_chunk_size` | `int` | `1500` | Maximum chunk size in characters (at least 1) |
 | `overlap_lines` | `int` | `2` | Overlapping lines between adjacent chunks |
 | `ignore_files` | `list[str] \| None` | `None` | Ignore filenames discovered within each directory index root, for example `[".gitignore"]` |
 | `exclude` | `list[str] \| None` | `None` | Additional gitignore-style patterns relative to each directory index root |
@@ -130,6 +130,7 @@ Scan all configured paths and index every markdown file (`.md`, `.markdown`) int
 
 - **Incremental by default.** Only new or changed chunks are embedded. Unchanged chunks are skipped via content-hash dedup.
 - **Stale cleanup.** Chunks from deleted files under configured directory paths are automatically removed. Explicit file paths are partial updates and do not prune other indexed sources.
+- **Incomplete scans.** If a permission or I/O error prevents listing a directory, MemSearch logs a warning, indexes readable files, and defers stale source cleanup until the next complete scan. `index_with_report()` reports `degraded` and lists the affected paths in `failed_files`. An unreadable subdirectory still allows `watch` to start.
 - **Deleted content.** If a section is removed from a file, its old chunks are cleaned up on the next `index()` call.
 - **Optional exclusions.** Ignore discovery is disabled unless `ignore_files` or `exclude` is provided. Rules never come from a parent of an explicit directory root, and `watch()` uses the same matcher.
 
@@ -165,7 +166,7 @@ n = await mem.index_file("./memory/2026-02-12.md")
 ### `search`
 
 ```python
-await mem.search(query, *, top_k=10) -> list[dict]
+await mem.search(query, *, top_k=10, source_prefix=None) -> list[dict]
 ```
 
 Semantic search across indexed chunks. Returns a list of result dicts, sorted by relevance.
@@ -174,6 +175,7 @@ Semantic search across indexed chunks. Returns a list of result dicts, sorted by
 |-----------|------|---------|-------------|
 | `query` | `str` | *(required)* | Natural-language search query |
 | `top_k` | `int` | `10` | Maximum number of results |
+| `source_prefix` | `str` or `Path` | `None` | Match a literal path prefix. To search a directory that is missing locally, pass a string ending in `/`, such as `"/data/notes/"`. |
 
 **Return value:** Each dict contains:
 
@@ -223,7 +225,7 @@ Use an LLM to compress indexed chunks into a summary. The summary is appended to
 
 | Provider | Default Model |
 |----------|--------------|
-| `openai` | `gpt-5-mini` |
+| `openai` | `gpt-6-luna` |
 | `anthropic` | `claude-sonnet-5-5` |
 | `gemini` | `gemini-3-flash-preview` |
 
@@ -313,7 +315,8 @@ A complete agent loop: seed knowledge, index it, then recall it during conversat
 
         # 2. Think — call LLM with memory context
         resp = llm.chat.completions.create(
-            model="gpt-5-mini",
+            model="gpt-6-luna",
+            reasoning_effort="none",
             messages=[
                 {"role": "system", "content": f"You have these memories:\n{context}"},
                 {"role": "user", "content": user_input},

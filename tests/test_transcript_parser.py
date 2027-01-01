@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from memsearch import transcript as tr
+from memsearch.cli import cli
 
 
 def _write(path: Path, rows: list[dict]) -> Path:
@@ -70,6 +72,128 @@ def test_codex_rollout_extracts_function_call(tmp_path: Path) -> None:
     assert tools[0].output == "deployed"
 
 
+def test_codex_response_messages_and_custom_tools(tmp_path: Path) -> None:
+    """Current rollouts store dialogue in response items, not message events."""
+    rows = [
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-1"}},
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "host instructions"}],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "id": "user-1",
+                "content": [
+                    {"type": "input_text", "text": "check the release"},
+                    {"type": "input_image", "image_url": "ignored"},
+                ],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "internal reasoning"}]},
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "c1",
+                "input": 'await tools.exec_command({cmd: "memsearch --version"})',
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "c1",
+                "output": [{"type": "text", "text": "memsearch, version 0.4.29"}],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "id": "assistant-1",
+                "phase": "final_answer",
+                "content": [
+                    {"type": "output_text", "text": "Release verified."},
+                    {"type": "output_text", "text": "The CLI is available."},
+                ],
+            },
+        },
+    ]
+    p = _write(tmp_path / "current-codex.jsonl", rows)
+    turns = tr.parse_transcript(p)
+    assert [(t.role, t.uuid, t.text) for t in turns] == [
+        ("user", "user-1", "check the release"),
+        ("assistant", "assistant-1", "Release verified.\nThe CLI is available."),
+    ]
+    assert turns[1].tools == [
+        tr.ToolCall("exec", 'await tools.exec_command({cmd: "memsearch --version"})', "memsearch, version 0.4.29")
+    ]
+    assert tr.select_turns(turns, "user-1", context=0) == [turns[0]]
+    assert "internal reasoning" not in tr.format_turns(turns)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_codex_dual_written_messages_are_not_repeated(tmp_path: Path, reverse: bool) -> None:
+    rows = []
+    for role, text in [("user", "release please"), ("assistant", "released")]:
+        pair = [
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message" if role == "user" else "agent_message",
+                    "id": role + "-1",
+                    "message": text,
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "id": role + "-1",
+                    "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
+                },
+            },
+        ]
+        rows.extend(reversed(pair) if reverse else pair)
+    turns = tr.parse_transcript(_write(tmp_path / "dual-codex.jsonl", rows))
+    assert [(t.role, t.text) for t in turns] == [("user", "release please"), ("assistant", "released")]
+
+
+@pytest.mark.parametrize("response_id", [None, "different-message"])
+def test_codex_preserves_repeated_text_without_matching_ids(tmp_path: Path, response_id: str | None) -> None:
+    rows = [
+        {"type": "event_msg", "payload": {"type": "user_message", "id": "first-message", "message": "retry"}},
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "id": response_id,
+                "content": [{"type": "input_text", "text": "retry"}],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]},
+        },
+    ]
+    turns = tr.parse_transcript(_write(tmp_path / "mixed-codex.jsonl", rows))
+    assert [(t.role, t.text) for t in turns] == [("user", "retry"), ("user", "retry"), ("assistant", "done")]
+
+
 def test_openclaw_format_extracts_tool_call(tmp_path: Path) -> None:
     p = _write(
         tmp_path / "o.jsonl",
@@ -132,6 +256,65 @@ def test_select_turns_by_id(tmp_path: Path) -> None:
     turns = tr.parse_transcript(p)
     sel = tr.select_turns(turns, "bbbb2222", context=0)
     assert [t.text for t in sel] == ["two"]
+
+
+def test_select_turns_rejects_reverse_prefix_and_prefers_exact() -> None:
+    short_turns = [
+        tr.Turn(role="user", uuid="1", text="first"),
+        tr.Turn(role="assistant", uuid="2", text="reply 1"),
+        tr.Turn(role="user", uuid="11", text="eleventh"),
+    ]
+    with pytest.raises(ValueError, match="Turn not found"):
+        tr.select_turns(short_turns, "12", context=0)
+    with pytest.raises(ValueError, match="Turn not found"):
+        tr.select_turns(short_turns[1:], "1", context=0)
+
+    uuid_turns = [
+        tr.Turn(role="user", uuid="12345678-aaaa", text="collision"),
+        tr.Turn(role="user", uuid="99999999-zzzz", text="other"),
+    ]
+    with pytest.raises(ValueError, match="Turn not found"):
+        tr.select_turns(uuid_turns, "12345678-bbbb", context=0)
+    assert tr.select_turns(uuid_turns, "12345678", context=0) == [uuid_turns[0]]
+
+    with_exact = [
+        *short_turns,
+        tr.Turn(role="user", uuid="120", text="hundred-twenty"),
+        tr.Turn(role="user", uuid="12", text="twelfth"),
+    ]
+    assert tr.select_turns(with_exact, "12", context=0) == [with_exact[4]]
+
+
+def test_select_turns_keeps_unfiltered_and_idless_transcripts() -> None:
+    turns = [tr.Turn(role="user", text="question"), tr.Turn(role="assistant", text="reply")]
+    assert tr.select_turns(turns, "missing", context=0) == turns
+    turns[0].uuid = "known"
+    assert tr.select_turns(turns, None, context=0) == turns
+    with pytest.raises(ValueError, match="Turn not found"):
+        tr.select_turns(turns, "missing", context=0)
+
+
+def test_select_turns_exact_id_wins_over_ambiguous_prefix() -> None:
+    turns = [tr.Turn(role="user", uuid=uid) for uid in ("abcd-1", "abcd-2", "abcd")]
+    assert tr.select_turns(turns, "abcd", context=0) == [turns[-1]]
+    with pytest.raises(ValueError, match="longer"):
+        tr.select_turns(turns[:-1], "abcd", context=0)
+
+
+@pytest.mark.parametrize(("target", "error"), [("missing", "Turn not found"), ("abcd", "longer"), ("", "empty")])
+@pytest.mark.parametrize("output_flags", [[], ["--json-output"]])
+def test_transcript_cli_rejects_unresolved_turns(
+    tmp_path: Path, target: str, error: str, output_flags: list[str]
+) -> None:
+    path = _write(
+        tmp_path / "session.jsonl",
+        [{"type": "user", "uuid": uid, "message": {"content": "unrelated text"}} for uid in ("abcd-1", "abcd-2")],
+    )
+    result = CliRunner().invoke(cli, ["transcript", str(path), "--turn", target, *output_flags])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert error in result.stderr
+    assert "unrelated text" not in result.stderr
 
 
 def test_tool_output_is_clipped(tmp_path: Path) -> None:

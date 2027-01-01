@@ -62,7 +62,10 @@ Higher-priority sources override lower-priority ones. Platform integrations use
 #### `memsearch config init`
 
 Launch an interactive wizard and write a TOML config file. Global mode walks
-through all configuration sections. Project mode writes only allowlisted local
+through all configuration sections. Plugin routing and maintenance are
+**opt-in**: choose which platforms to configure, then answer detailed questions
+for those platforms. Skipped sections keep their existing settings.
+Project mode writes only allowlisted local
 indexing keys to `.memsearch.toml`. Newly generated files explicitly enable
 `.gitignore` discovery with `indexing.ignore_files = [".gitignore"]`; upgrades
 never rewrite existing config files.
@@ -83,6 +86,7 @@ Writing to: /home/user/.memsearch/config.toml
 
 -- Embedding --
   Provider (openai/google/voyage/jina/mistral/ollama/local/onnx) [openai]:
+  Base URL (empty for default, or env:VAR_NAME) []:
   Model (empty for provider default) []:
 
 -- Chunking --
@@ -94,18 +98,40 @@ Writing to: /home/user/.memsearch/config.toml
 
 -- LLM (for memsearch compact) --
   Provider (empty/openai/anthropic/gemini) []:
+  Base URL (empty for default, or env:VAR_NAME) []:
   Model []:
 
 -- Plugin summarize routing --
   Leave provider empty/native to keep each plugin's current native summarizer.
-  Codex automatic summaries enabled [Y/n]:
-  Codex summarize provider []:
-  Codex summarize model []:
+  Only platforms you opt into are written; skipped platforms keep their current settings.
+  Configure Claude Code summarize routing? [y/N]:
+  Configure Codex summarize routing? [y/N]:
+  Configure OpenCode summarize routing? [y/N]:
+  Configure OpenClaw summarize routing? [y/N]:
+  Configure Antigravity summarize routing? [y/N]:
+  Configure Pi summarize routing? [y/N]: y
+  Pi automatic summaries enabled [Y/n]:
+  Pi summarize provider [native]:
+  Pi summarize model []:
 
 -- Advanced maintenance --
   Disabled by default. Configure provider/model if you enable these tasks.
-  Codex project review enabled [y/N]:
-  Codex user profile enabled [y/N]:
+  Disabled tasks skip their remaining settings and keep any existing values.
+  Configure advanced maintenance? [y/N]: y
+  Configure Claude Code maintenance? [y/N]:
+  Configure Codex maintenance? [y/N]:
+  Configure OpenCode maintenance? [y/N]:
+  Configure OpenClaw maintenance? [y/N]:
+  Configure Antigravity maintenance? [y/N]:
+  Configure Pi maintenance? [y/N]: y
+  Pi project review enabled [y/N]: y
+  Pi project review provider [native]:
+  Pi project review model []:
+  Pi project review min interval hours [24]:
+  Pi project review input dir [.memsearch/memory]:
+  Pi project review output file [.memsearch/PROJECT.md]:
+  Pi user profile enabled [y/N]:
+  Pi memory to skill enabled [y/N]:
 
 -- Prompts --
   Leave empty to use built-in defaults.
@@ -115,6 +141,23 @@ Writing to: /home/user/.memsearch/config.toml
 
 Config saved to /home/user/.memsearch/config.toml
 ```
+
+Summary configuration defaults to `y` for platforms with existing summary
+settings. Maintenance configuration defaults to `y` when a task is enabled,
+both for the overall section and for each platform. Answering `N` to a
+configuration question preserves that section. Within a selected platform,
+answering `N` to an **enabled** question disables the task, skips its remaining
+prompts, and preserves its provider, model, interval, and paths.
+
+If a config file contains invalid TOML, commands that read it report the file
+and the parser's error details:
+
+```bash
+$ memsearch config init
+Configuration error: Cannot parse /home/user/.memsearch/config.toml: Cannot declare ('plugins', 'pi', 'summarize') twice (at line 88, column 22)
+```
+
+Nothing is written until the file parses again.
 
 Create a project-level config:
 
@@ -227,12 +270,13 @@ prompt_file = ""
 
 [llm]
 provider = ""
+base_url = ""
 model = ""
 
 [llm.providers.openai]
 type = "openai"
-model = "gpt-5-mini"
 base_url = ""
+model = "gpt-6-luna"
 api_key = "env:OPENAI_API_KEY"
 
 [plugins.claude-code.summarize]
@@ -286,7 +330,7 @@ provider = "openai"
 | `embedding.batch_size` | int | `0` | Embedding batch size (0 = provider default) |
 | `embedding.base_url` | string | `""` | OpenAI-compatible API base URL (empty = SDK default) |
 | `embedding.api_key` | string | `""` | API key for embedding provider (supports `env:VAR_NAME` syntax) |
-| `chunking.max_chunk_size` | int | `1500` | Maximum chunk size in characters |
+| `chunking.max_chunk_size` | int | `1500` | Maximum chunk size in characters (at least 1) |
 | `chunking.overlap_lines` | int | `2` | Number of overlapping lines between adjacent chunks |
 | `indexing.ignore_files` | list[string] | `[]` | Ignore filenames discovered within each directory index root; new `config init` files write `[".gitignore"]` |
 | `indexing.exclude` | list[string] | `[]` | Additional gitignore-style patterns relative to each index root |
@@ -424,6 +468,7 @@ and the [bilingual evaluation](https://github.com/zilliztech/memsearch/blob/main
 |------|-------|---------|-------------|
 | `QUERY` | | *(required)* | Natural-language search query |
 | `--top-k` | `-k` | `5` | Maximum number of results to return |
+| `--source-prefix` | | | Match a literal path prefix. Existing directories include their subdirectories. Use a trailing `/` for a directory that is missing locally. |
 | `--provider` | `-p` | `openai` | Embedding provider (must match the provider used at index time) |
 | `--model` | `-m` | provider default | Override the embedding model |
 | `--base-url` | | *(none)* | OpenAI-compatible API base URL |
@@ -499,7 +544,7 @@ Start a long-running file watcher that monitors directories for markdown file ch
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `PATHS` | | *(required)* | One or more directories to watch |
+| `PATHS` | | *(required)* | One or more directories or markdown files to watch |
 | `--debounce-ms` | | `1500` | Debounce delay in milliseconds; multiple rapid changes to the same file within this window are collapsed into a single re-index |
 | `--provider` | `-p` | `openai` | Embedding provider |
 | `--model` | `-m` | provider default | Override the embedding model |
@@ -538,7 +583,7 @@ Watching 2 path(s) for changes... (Ctrl+C to stop)
 
 - **Initial index on startup.** The watcher indexes all existing files before it starts monitoring. Content-hash dedup means unchanged files are skipped with zero API calls — only genuinely new or modified content is embedded.
 - **Debounce.** Editors that write files in multiple steps (e.g., write temp file, then rename) can trigger several events in quick succession. The debounce window collapses these into one re-index operation.
-- **Recursive.** The watcher monitors all subdirectories recursively.
+- **Recursive.** The watcher monitors all subdirectories recursively. A file passed directly is watched on its own, without its siblings.
 - **Same exclusions as index.** The initial scan and later created/modified events use the same root-bounded ignore matcher. Run a full directory index after changing rules to clean up content indexed under older rules.
 - **Singleton behavior.** Only one watcher process should run per directory set. Running multiple watchers on the same paths will cause duplicate indexing work (though dedup by content hash means the index stays consistent).
 - **Stop with Ctrl+C.** The watcher runs until you interrupt it.
@@ -572,7 +617,7 @@ Use an LLM to compress all indexed chunks (or a subset) into a condensed markdow
 
 | Provider | Default Model |
 |----------|--------------|
-| `openai` | `gpt-5-mini` |
+| `openai` | `gpt-6-luna` |
 | `anthropic` | `claude-sonnet-5-5` |
 | `gemini` | `gemini-3-flash-preview` |
 
@@ -700,7 +745,7 @@ $ memsearch expand a1b2c3d4e5f6 --json-output
 ### Notes
 
 - **Source file must exist.** The `expand` command reads the original markdown file from disk. If the source file has been moved or deleted, the command will fail with an error.
-- **Anchor parsing.** If the expanded text contains an HTML anchor comment in the format `<!-- session:ID turn:ID transcript:PATH -->`, the command parses it and displays the session, turn, and transcript file information. This connects memory chunks to their original conversation transcripts.
+- **Anchor parsing.** `expand` reads the session, turn, and transcript path from a comment like `<!-- session:ID turn:ID transcript:PATH -->`. With `--lines`, it shows neighboring sections for context but reports an anchor only if it appears within the displayed part of the selected chunk's section.
 - **Workflow: search then expand.** A typical workflow is to `search` first, note the `chunk_hash` from a result, then `expand` it to see more context.
 
 ---
@@ -716,7 +761,7 @@ Parse a session transcript and display its conversation turns **with the tool ca
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
 | `JSONL_PATH` | | *(required)* | Path to the JSONL transcript file |
-| `--turn` | `-t` | *(show all)* | Target turn UUID (prefix match supported) |
+| `--turn` | `-t` | *(show all)* | Turn ID or unique prefix. Numeric step IDs must match exactly. |
 | `--context` | `-c` | `3` | Number of turns to show before and after the target turn |
 | `--json-output` | `-j` | `false` | Output as JSON |
 
@@ -761,7 +806,7 @@ $ memsearch transcript ./transcripts/session-abc123.jsonl --json-output
 ### Notes
 
 - **Tool calls are the point.** Unlike the journal summaries, this includes the exact command for each tool call and (truncated) output — which is what makes a distilled skill accurate. See [Skills from Memory](home/skills-from-memory.md).
-- **UUID prefix matching.** The first 6-8 characters of a turn id are usually enough; some formats (e.g. Codex rollouts) have no per-turn id, in which case all turns are returned.
+- **Turn lookup.** An exact ID takes priority. For UUIDs, you can also use a unique prefix. Use the full number for numeric step IDs. If the ID is missing or the prefix matches multiple turns, the command exits with an error. Omit `--turn` to show all turns. Transcripts without per-turn IDs always show all turns.
 - **Unknown formats** exit with a non-zero status and a message, so a caller can fall back to reading the file directly.
 - **Three-level progressive disclosure workflow:** `search` (L1: chunk snippet) -> `expand` (L2: full section) -> `transcript` (L3: original conversation).
 

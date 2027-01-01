@@ -23,10 +23,95 @@ def _load_runner():
 def test_plugin_maintenance_runner_copies_match_shared() -> None:
     root = Path(__file__).resolve().parents[1]
     shared = (root / "plugins" / "_shared" / "scripts" / "maintenance-runner.py").read_text(encoding="utf-8")
-    for platform in ["claude-code", "codex", "openclaw", "opencode", "dsh", "antigravity"]:
-        # ``pi`` joins this list once plugins/pi/scripts exists (plugin PR).
+    for platform in ["claude-code", "codex", "openclaw", "opencode", "dsh", "antigravity", "pi"]:
         copied = (root / "plugins" / platform / "scripts" / "maintenance-runner.py").read_text(encoding="utf-8")
         assert copied == shared
+
+
+@pytest.mark.parametrize(
+    ("shebang", "override", "expected"),
+    [
+        ("#!/opt/venv/bin/python3", "", "/opt/venv/bin/python3"),
+        ("#!/usr/bin/env python3", "", "python3"),
+        ("#!/usr/bin/env -S python3 -I", "", "python3"),
+        ("#!/opt/venv/bin/pypy3", "", "/opt/venv/bin/pypy3"),
+        ("#!/usr/bin/env bash", "", "/usr/bin/uv"),
+        ("#!/bin/sh", "", "/usr/bin/uv"),
+        ("#!/usr/bin/python-wrapper", "", "/usr/bin/uv"),
+        ("", "", "/usr/bin/uv"),
+        ("#!/bin/bash", "/opt/pipx/bin/python", "/opt/pipx/bin/python"),
+        ("#!/usr/bin/env python3", "/opt/pipx/bin/python", "/opt/pipx/bin/python"),
+        ("#!/bin/bash", '["/Python Env/python", "-I"]', "/Python Env/python"),
+        ("#!/bin/bash", '"/Python Env/python" -I', "/Python Env/python"),
+    ],
+)
+def test_runner_restarts_only_under_a_python_interpreter(
+    tmp_path: Path, monkeypatch, shebang: str, override: str, expected: str
+) -> None:
+    runner = _load_runner()
+    cli = tmp_path / "memsearch"
+    cli.write_text(f"{shebang}\n", encoding="utf-8")
+    paths = {"memsearch": str(cli), "uv": "/usr/bin/uv"}
+    started: list[str] = []
+
+    def fake_reexec(argv, env):
+        started.append(argv[0])
+        if "-I" in shebang or "-I" in override:
+            assert argv[1] == "-I"
+        raise SystemExit(0)
+
+    monkeypatch.setitem(sys.modules, "memsearch", None)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+    monkeypatch.setenv("MEMSEARCH_PYTHON", override)
+    monkeypatch.delenv("MEMSEARCH_MAINTENANCE_UV_BOOTSTRAP", raising=False)
+    monkeypatch.setattr(runner.shutil, "which", lambda name: paths.get(name, name))
+    monkeypatch.setattr(runner, "_reexec", fake_reexec)
+
+    with pytest.raises(SystemExit):
+        runner.ensure_memsearch_importable(tmp_path / "entry.py")
+
+    assert started == [expected]
+
+
+@pytest.mark.parametrize("override", ["", "[]", '["python", 1]', '"unterminated', "/missing/python"])
+def test_runner_reports_unavailable_python_without_shell_fallback(tmp_path: Path, monkeypatch, override: str) -> None:
+    runner = _load_runner()
+    cli = tmp_path / "memsearch"
+    cli.write_text("#!/bin/bash\n", encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "memsearch", None)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+    monkeypatch.setenv("MEMSEARCH_PYTHON", override)
+    monkeypatch.delenv("MEMSEARCH_MAINTENANCE_UV_BOOTSTRAP", raising=False)
+    monkeypatch.setattr(runner.shutil, "which", lambda name: str(cli) if name == "memsearch" else None)
+    monkeypatch.setattr(runner, "_reexec", lambda *args: (_ for _ in ()).throw(FileNotFoundError()))
+    with pytest.raises(runner.MemSearchPythonError, match="MEMSEARCH_PYTHON"):
+        runner.ensure_memsearch_importable()
+
+
+def test_runner_reports_failed_bootstrap_without_restarting_again(monkeypatch) -> None:
+    runner = _load_runner()
+    monkeypatch.setitem(sys.modules, "memsearch", None)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+    monkeypatch.setenv("MEMSEARCH_MAINTENANCE_UV_BOOTSTRAP", "1")
+    with pytest.raises(runner.MemSearchPythonError, match="MEMSEARCH_PYTHON"):
+        runner.ensure_memsearch_importable()
+
+
+def test_reexec_keeps_stdin_connected_to_the_child() -> None:
+    runner = Path(__file__).resolve().parents[1] / "plugins" / "_shared" / "scripts" / "maintenance-runner.py"
+    parent = (
+        "import os,runpy,sys\n"
+        "module = runpy.run_path(sys.argv[1])\n"
+        "module['_reexec']([sys.executable, '-c', 'print(input())'], os.environ.copy())\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", parent, str(runner)], input="host reply\n", capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "host reply"
 
 
 def test_plugin_maintenance_runner_uses_global_config(tmp_path: Path, monkeypatch) -> None:
@@ -273,6 +358,7 @@ def test_pi_native_runner_uses_one_shot_pi_command(tmp_path: Path, monkeypatch) 
         captured["env"] = env
         captured["cwd"] = cwd
         captured["timeout"] = timeout
+        captured["input"] = input_text
         return 'Here you go:\n{"action":"none","reason":"ok"}'
 
     monkeypatch.setattr(runner, "run_command", fake_run_command)
@@ -290,8 +376,9 @@ def test_pi_native_runner_uses_one_shot_pi_command(tmp_path: Path, monkeypatch) 
         "--no-context-files",
         "--system-prompt",
         "You are a maintenance task runner. Output only the requested JSON object.",
-        "maintenance prompt",
     ]
+    assert captured["input"] == "maintenance prompt"
+    assert "maintenance prompt" not in captured["cmd"]
     assert captured["env"]["MEMSEARCH_DISABLE"] == "1"  # plugin inert inside the child process
     assert captured["cwd"] == tmp_path
     assert captured["timeout"] == 120
@@ -303,6 +390,7 @@ def test_pi_native_runner_honours_invocation_and_model(tmp_path: Path, monkeypat
 
     def fake_run_command(cmd, *, env, cwd, timeout, input_text=None):
         captured["cmd"] = cmd
+        captured["input"] = input_text
         return '{"action":"none"}'
 
     monkeypatch.setattr(runner, "run_command", fake_run_command)
@@ -313,7 +401,8 @@ def test_pi_native_runner_honours_invocation_and_model(tmp_path: Path, monkeypat
     assert captured["cmd"][:4] == ["node", "/opt/pi/dist/cli.js", "--flag", "-p"]
     assert "--model" in captured["cmd"]
     assert captured["cmd"][captured["cmd"].index("--model") + 1] == "anthropic/claude-haiku-4-5"
-    assert captured["cmd"][-1] == "prompt"
+    assert captured["input"] == "prompt"
+    assert "prompt" not in captured["cmd"]
 
 
 def test_pi_is_a_native_maintenance_platform(tmp_path: Path) -> None:

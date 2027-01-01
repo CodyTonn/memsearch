@@ -45,8 +45,11 @@ uv tool install "memsearch[onnx]"
 Verify the CLI and the resolved settings:
 
 ```bash
-memsearch config list --default-collection
+memsearch --version   # needs 0.4.28 or newer (the release that teaches `memsearch transcript` the Pi session dialect)
+memsearch config list
 ```
+
+Use `/memsearch:status` inside Pi to see the plugin's effective collection and whether it differs from the derived per-project name. The plugin passes that derived name as a default on every CLI call; an explicit `[milvus] collection` in your config file still wins.
 
 The first session creates `.memsearch/` in the project (SQLite Milvus Lite database, index state) and `.memsearch/memory/` for the journals.
 
@@ -60,9 +63,25 @@ memsearch config set plugins.pi.summarize.model anthropic/claude-haiku
 
 # Or route summaries through a memsearch-managed provider
 memsearch config set plugins.pi.summarize.provider my-provider
+
+# Stop writing notes entirely (no model call, no journal entry)
+memsearch config set plugins.pi.summarize.enabled false
 ```
 
 `native` (the default) means "ask Pi". A provider name must exist under `[llm.providers.<name>]`. Failure at any step degrades to a deterministic summary rather than losing the turn.
+
+To change the summarization instructions, point the shared template key at a file — the same setting every other agent plugin uses:
+
+```toml
+[prompts]
+summarize = "~/.memsearch/summarize.txt"
+```
+
+The plugin renders `{{AGENT_NAME}}` as `Pi` and falls back to the bundled template when the path is unset, empty, or unreadable.
+
+`plugins.pi` settings are read once per session. After editing a config file, restart Pi or `/reload` the extension; a running session keeps the settings it started with.
+
+`summarize.*` and `[prompts] summarize` are understood by older CLI builds too. `memory_dir`, `capture.*` and `index.*` are newer: a memsearch release that predates them drops the keys when it serializes the config, so the extension falls back to the defaults above (`MEMSEARCH_PI_MEMORY_DIR` still works). `memsearch config list --default-collection <derived>` shows what the CLI actually resolved.
 
 ## Choose the embedding model
 
@@ -73,8 +92,12 @@ The plugin passes `--provider onnx` unless one of your config files names an emb
 Journals are plain Markdown in the project checkout, so they can be reviewed, committed, or deleted with normal tooling. The index lives in `.memsearch/` next to them and is rebuildable:
 
 ```bash
-memsearch index .memsearch/memory --collection "$(bash plugins/pi/scripts/derive-collection.sh "$PWD")"
+/memsearch:index
 ```
+
+When developing from a source checkout, the collection helper is also available
+as `bash plugins/pi/scripts/derive-collection.sh "$PWD"`; npm installations do
+not include that repository-relative path.
 
 Set `plugins.pi.memory_dir` (or `MEMSEARCH_PI_MEMORY_DIR`) to move the journals somewhere else, for example a directory you keep out of git.
 

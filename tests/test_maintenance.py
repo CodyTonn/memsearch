@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
+import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,34 @@ from memsearch.maintenance import (
     run_memory_command,
     run_task_llm,
 )
+
+
+def _assert_offset_timestamp(value: str) -> None:
+    assert re.search(r"[+-]\d{2}:\d{2}$", value), value
+    parsed = datetime.fromisoformat(value)
+    assert parsed.tzinfo is not None
+    assert parsed.utcoffset() == datetime.now().astimezone().utcoffset()
+
+
+def test_is_due_accepts_historical_z_and_offset_timestamps() -> None:
+    cfg = PluginMaintenanceTaskConfig(min_interval_hours=1)
+    now = datetime.now(timezone.utc)
+
+    for timestamp in (
+        (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+        (now - timedelta(hours=2)).astimezone().isoformat(),
+    ):
+        due, reason = maintenance._is_due(cfg, {"last_success_at": timestamp}, "sha256:new", False)
+        assert due is True, timestamp
+        assert reason == "due"
+
+    for timestamp in (
+        now.isoformat().replace("+00:00", "Z"),
+        now.astimezone().isoformat(),
+    ):
+        due, reason = maintenance._is_due(cfg, {"last_success_at": timestamp}, "sha256:new", False)
+        assert due is False, timestamp
+        assert reason == "not due for 1h"
 
 
 def test_maintenance_routes_gemini_provider_to_tool_runner(tmp_path: Path, monkeypatch) -> None:
@@ -400,6 +429,27 @@ def test_parse_task_response_rejects_invalid_action() -> None:
         _parse_task_response(raw)
 
 
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        {"summary": "oops"},
+        ["item 1", "item 2"],
+        True,
+        123,
+        None,
+        "   \n  ",
+    ],
+)
+def test_parse_task_response_rejects_non_string_or_empty_replace_content(bad_content: object) -> None:
+    raw = json.dumps({"action": "replace", "reason": "bad shape", "content": bad_content})
+
+    with pytest.raises(
+        RuntimeError,
+        match="requires a non-empty string content",
+    ):
+        _parse_task_response(raw)
+
+
 def test_parse_task_response_rejects_nested_action_inside_non_dict() -> None:
     raw = '[{"action":"none"}] trailing prose'
 
@@ -493,6 +543,63 @@ def test_maintenance_replace_writes_output_and_state(tmp_path: Path) -> None:
     state = json.loads((project / ".memsearch" / ".maintenance-state.json").read_text(encoding="utf-8"))
     assert state["codex.project_review"]["last_action"] == "replace"
     assert state["codex.project_review"]["last_input_digest"].startswith("sha256:")
+    _assert_offset_timestamp(state["codex.project_review"]["last_checked_at"])
+    _assert_offset_timestamp(state["codex.project_review"]["last_success_at"])
+
+
+@pytest.mark.parametrize(
+    "bad_content",
+    [
+        {"summary": "oops"},
+        ["item 1", "item 2"],
+        True,
+        42,
+        None,
+        "   ",
+    ],
+)
+def test_maintenance_replace_rejects_invalid_content_without_corrupting_file(
+    tmp_path: Path, bad_content: object
+) -> None:
+    project = tmp_path / "repo"
+    memory = project / ".memsearch" / "memory"
+    memory.mkdir(parents=True)
+    (memory / "2026-05-27.md").write_text("### 10:00\n- User discussed maintenance runner.\n", encoding="utf-8")
+    output_file = project / ".memsearch" / "PROJECT.md"
+    original = "# Project Memory\n\n- Keep this intact.\n"
+    output_file.write_text(original, encoding="utf-8")
+
+    cfg = MemSearchConfig()
+    cfg.plugins.codex.project_review.enabled = True
+    cfg.plugins.codex.project_review.provider = "openai"
+
+    calls = 0
+
+    def runner(ctx, prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return json.dumps({"action": "replace", "reason": "malformed", "content": bad_content})
+        return json.dumps(
+            {
+                "action": "replace",
+                "reason": "recovered",
+                "content": "# Project Memory\n\n- Updated cleanly.",
+            }
+        )
+
+    with pytest.raises(RuntimeError, match="requires a non-empty string content"):
+        run_due_tasks(platform="codex", project_dir=project, cfg=cfg, llm_runner=runner)
+
+    assert output_file.read_text(encoding="utf-8") == original
+    state = json.loads((project / ".memsearch" / ".maintenance-state.json").read_text(encoding="utf-8"))
+    assert state["codex.project_review"]["last_action"] == "error"
+    assert "requires a non-empty string content" in state["codex.project_review"]["last_error"]
+    assert "last_input_digest" not in state["codex.project_review"]
+
+    results = run_due_tasks(platform="codex", project_dir=project, cfg=cfg, llm_runner=runner)
+    assert [r.action for r in results] == ["replace", "disabled"]
+    assert output_file.read_text(encoding="utf-8") == "# Project Memory\n\n- Updated cleanly.\n"
 
 
 def test_maintenance_failure_records_state(tmp_path: Path) -> None:
@@ -520,7 +627,8 @@ def test_maintenance_failure_records_state(tmp_path: Path) -> None:
     state = json.loads((project / ".memsearch" / ".maintenance-state.json").read_text(encoding="utf-8"))
     task_state = state["codex.project_review"]
     assert task_state["last_action"] == "error"
-    assert task_state["last_failed_at"]
+    _assert_offset_timestamp(task_state["last_checked_at"])
+    _assert_offset_timestamp(task_state["last_failed_at"])
     assert task_state["failed_input_digest"].startswith("sha256:")
     assert "provider timeout" in task_state["last_error"]
 
@@ -594,135 +702,3 @@ def test_native_provider_requires_plugin_runner(tmp_path: Path) -> None:
         assert "plugin runner" in str(e)
     else:
         raise AssertionError("native maintenance provider should require plugin runner")
-
-
-def test_run_memory_command_allows_transcript_outside_roots(tmp_path: Path) -> None:
-    # `memsearch transcript` is a bounded read-only formatter, so it may target a
-    # transcript outside the memory roots (originals live in ~/.<agent>/...).
-    project = tmp_path / "repo"
-    (project / ".memsearch" / "memory").mkdir(parents=True)
-    ctx = TaskContext(
-        platform="claude-code",
-        task="memory_to_skill",
-        task_config=PluginMaintenanceTaskConfig(),
-        project_dir=project,
-        memsearch_dir=project / ".memsearch",
-        input_dir=project / ".memsearch" / "memory",
-        output_file=project / ".memsearch" / "skill-candidates",
-        input_digest="sha256:test",
-    )
-    out = run_memory_command(f"memsearch transcript {tmp_path}/outside.jsonl", ctx)
-    assert "outside allowed memory roots" not in out  # not rejected by the path sandbox
-
-    # A non-transcript command pointed outside the roots is still rejected.
-    rejected = run_memory_command(f"grep foo {tmp_path}/outside.txt", ctx)
-    assert "outside allowed memory roots" in rejected
-
-
-def test_run_memory_command_decodes_only_memsearch_as_utf8(tmp_path: Path, monkeypatch) -> None:
-    project = tmp_path / "repo"
-    memory = project / ".memsearch" / "memory"
-    memory.mkdir(parents=True)
-    stub_dir = tmp_path / "bin"
-    stub_dir.mkdir()
-    stub_script = stub_dir / "memsearch_stub.py"
-    stub_script.write_text(
-        """\
-#!/usr/bin/env python3
-import os
-import sys
-
-sys.stdout.buffer.write("展开结果丁: 中文内容\\n".encode("utf-8"))
-sys.stderr.buffer.write("诊断丁: UTF-8 stderr\\n".encode("utf-8"))
-raise SystemExit(int(os.environ.get("MEMSEARCH_STUB_EXIT", "0")))
-""",
-        encoding="utf-8",
-    )
-    if os.name == "nt":
-        # Windows cannot exec a shebang script; a .cmd shim is what npm/uv installs look like.
-        stub = stub_dir / "memsearch.cmd"
-        stub.write_text(f'@"{sys.executable}" "{stub_script}" %*\r\n', encoding="utf-8")
-    else:
-        stub = stub_dir / "memsearch"
-        stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub_script}" "$@"\n', encoding="utf-8")
-        stub.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{stub_dir}{os.pathsep}{os.environ['PATH']}")
-    ctx = TaskContext(
-        platform="codex",
-        task="project_review",
-        task_config=PluginMaintenanceTaskConfig(),
-        project_dir=project,
-        memsearch_dir=project / ".memsearch",
-        input_dir=memory,
-        output_file=project / "PROJECT.md",
-        input_digest="sha256:test",
-    )
-
-    # The hazard: a cp1252 locale cannot decode memsearch's UTF-8 output. Decode the raw
-    # bytes explicitly -- on Windows, subprocess decodes in reader threads, where the
-    # error is swallowed and stdout silently becomes None instead of raising.
-    raw = subprocess.run(
-        [sys.executable, str(stub_script), "expand", "deadbeef"],
-        capture_output=True,
-        check=False,
-    )
-    with pytest.raises(UnicodeDecodeError):
-        raw.stdout.decode("cp1252", errors="strict")
-
-    real_run = subprocess.run
-    completed = []
-
-    def cp1252_default(*args, **kwargs):
-        if kwargs.get("text") and "encoding" not in kwargs:
-            kwargs["encoding"] = "cp1252"
-            kwargs["errors"] = "strict"
-        result = real_run(*args, **kwargs)
-        completed.append(result)
-        return result
-
-    monkeypatch.setattr(maintenance.subprocess, "run", cp1252_default)
-
-    assert run_memory_command("memsearch expand deadbeef", ctx) == "展开结果丁: 中文内容"
-    assert completed[-1].stderr == "诊断丁: UTF-8 stderr\n"
-    assert completed[-1].returncode == 0
-
-    monkeypatch.setenv("MEMSEARCH_STUB_EXIT", "7")
-    assert run_memory_command("memsearch transcript outside.jsonl", ctx) == "展开结果丁: 中文内容"
-    assert completed[-1].stderr == "诊断丁: UTF-8 stderr\n"
-    assert completed[-1].returncode == 7
-
-
-def test_run_memory_command_preserves_error_fallback_and_local_command_encoding(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    project = tmp_path / "repo"
-    memory = project / ".memsearch" / "memory"
-    memory.mkdir(parents=True)
-    ctx = TaskContext(
-        platform="codex",
-        task="project_review",
-        task_config=PluginMaintenanceTaskConfig(),
-        project_dir=project,
-        memsearch_dir=project / ".memsearch",
-        input_dir=memory,
-        output_file=project / "PROJECT.md",
-        input_digest="sha256:test",
-    )
-    calls = []
-
-    def fake_run(argv, **kwargs):
-        calls.append((argv, kwargs))
-        if Path(argv[0]).stem.lower() == "memsearch":  # argv[0] may be resolved to memsearch.exe
-            raise OSError("command failed")
-        return subprocess.CompletedProcess(argv, 0, stdout="local output\n", stderr="")
-
-    monkeypatch.setattr(maintenance.subprocess, "run", fake_run)
-
-    assert run_memory_command("memsearch expand deadbeef", ctx) == "Error: command failed"
-    assert calls[-1][1]["encoding"] == "utf-8"
-    assert calls[-1][1]["errors"] == "strict"
-
-    assert run_memory_command(f"find {memory} -name '*.md'", ctx) == "local output"
-    assert "encoding" not in calls[-1][1]
-    assert "errors" not in calls[-1][1]

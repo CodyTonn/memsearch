@@ -216,6 +216,35 @@ export function isRemoteMilvus(uri: string): boolean {
   return /^(https?|tcp|unix):/i.test(uri.trim());
 }
 
+/**
+ * Collection name the CLI will actually use.
+ *
+ * Every command passes `--default-collection <derived>`, so an explicit
+ * `[milvus] collection` in a config file wins while the per-project derived
+ * name stays the fallback. This resolves that precedence for display (`/memsearch:status`,
+ * the injected hint) so nothing reports the derived name as if it were in use.
+ */
+export async function resolveEffectiveCollection(
+  command: Command | undefined,
+  root: string,
+  derived: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (!command) return derived;
+  try {
+    const value = await run(
+      command,
+      ["config", "get", "milvus.collection", "--default-collection", derived],
+      root,
+      signal,
+      5_000,
+    );
+    return value || derived;
+  } catch {
+    return derived;
+  }
+}
+
 export interface PiConfig {
   memoryDir: string;
   contextInjection: boolean;
@@ -223,8 +252,10 @@ export interface PiConfig {
   recoverTurns: number;
   debounceMs: number;
   minIntervalMs: number;
+  summarizeEnabled: boolean;
   summarizeProvider: string;
   summarizeModel: string;
+  /** Template file (`[prompts] summarize`); empty = bundled template. */
   summarizePrompt: string;
   summarizeMaxInputChars: number;
 }
@@ -236,6 +267,7 @@ export const DEFAULT_PI_CONFIG: PiConfig = {
   recoverTurns: 3,
   debounceMs: 500,
   minIntervalMs: 0,
+  summarizeEnabled: true,
   summarizeProvider: "native",
   summarizeModel: "",
   summarizePrompt: "",
@@ -270,10 +302,12 @@ function booleanValue(value: unknown, fallback: boolean): boolean {
  * memsearch build (without the Pi runtime knobs) still works.
  */
 export function parsePiConfig(config: unknown): PiConfig {
-  const pi = record(record(record(config).plugins).pi);
+  const root = record(config);
+  const pi = record(record(root.plugins).pi);
   const capture = record(pi.capture);
   const index = record(pi.index);
   const summarize = record(pi.summarize);
+  const prompts = record(root.prompts);
   return {
     memoryDir: stringValue(pi.memory_dir, DEFAULT_PI_CONFIG.memoryDir),
     contextInjection: booleanValue(pi.context_injection, DEFAULT_PI_CONFIG.contextInjection),
@@ -281,9 +315,12 @@ export function parsePiConfig(config: unknown): PiConfig {
     recoverTurns: numberValue(capture.recover_turns, DEFAULT_PI_CONFIG.recoverTurns, 0),
     debounceMs: numberValue(index.debounce_ms, DEFAULT_PI_CONFIG.debounceMs, 0),
     minIntervalMs: numberValue(index.min_interval_ms, DEFAULT_PI_CONFIG.minIntervalMs, 0),
+    summarizeEnabled: booleanValue(summarize.enabled, DEFAULT_PI_CONFIG.summarizeEnabled),
     summarizeProvider: stringValue(summarize.provider, DEFAULT_PI_CONFIG.summarizeProvider),
     summarizeModel: stringValue(summarize.model, DEFAULT_PI_CONFIG.summarizeModel),
-    summarizePrompt: stringValue(summarize.prompt, DEFAULT_PI_CONFIG.summarizePrompt),
+    // Shared with the CLI and every other plugin: `[prompts] summarize` is a
+    // template file, so there is one prompt setting, not one per platform.
+    summarizePrompt: stringValue(prompts.summarize, DEFAULT_PI_CONFIG.summarizePrompt),
     summarizeMaxInputChars: numberValue(summarize.max_input_chars, DEFAULT_PI_CONFIG.summarizeMaxInputChars, 200),
   };
 }
@@ -332,13 +369,41 @@ export function stateDir(memoryDir: string): string {
   return basename(parent) === ".memsearch" ? parent : join(memoryDir, ".memsearch");
 }
 
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/**
+ * Local calendar day (`YYYY-MM-DD`). Log files must roll over at local midnight:
+ * `toISOString()` would split a local day at the UTC boundary and file the first
+ * hours of a day under yesterday's name in every timezone east of UTC.
+ */
+export function logDay(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+/**
+ * Local timestamp (`YYYY-MM-DDTHH:mm:ss.SSS+HH:MM`). Never `toISOString()`:
+ * a UTC stamp from a log written at 10:50 local in UTC+8 reads as 02:50, which
+ * is actively misleading when debugging a failed capture or index pass.
+ * The offset is explicit, so a pasted line still resolves to one instant.
+ */
+export function logTimestamp(date: Date): string {
+  const offset = -date.getTimezoneOffset();
+  const sign = offset < 0 ? "-" : "+";
+  const absolute = Math.abs(offset);
+  const zone = `${sign}${pad2(Math.floor(absolute / 60))}:${pad2(absolute % 60)}`;
+  const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  const millis = String(date.getMilliseconds()).padStart(3, "0");
+  return `${logDay(date)}T${time}.${millis}${zone}`;
+}
+
 /** Diagnostics never reach the host context; they land in ~/.memsearch/logs. */
-export function logPi(message: string): void {
+export function logPi(message: string, now: Date = new Date()): void {
   try {
     const dir = join(homedir(), ".memsearch", "logs");
     mkdirSync(dir, { recursive: true });
-    const day = new Date().toISOString().slice(0, 10);
-    appendFileSync(join(dir, `pi-${day}.log`), `${new Date().toISOString()} ${message}\n`);
+    appendFileSync(join(dir, `pi-${logDay(now)}.log`), `${logTimestamp(now)} ${message}\n`);
   } catch { /* logging must never break a turn */ }
 }
 
@@ -347,6 +412,8 @@ export function logPi(message: string): void {
  *
  * Capturing several turns in a row would otherwise stack CLI processes; one
  * in-flight run plus a trailing re-run keeps the index fresh without piling up.
+ * The index pass uses `--default-collection`, exactly like search/expand, so an
+ * explicit `[milvus] collection` writes and reads the same collection.
  */
 export class IndexScheduler {
   private timer: NodeJS.Timeout | undefined;
@@ -416,7 +483,7 @@ export class IndexScheduler {
     this.lastStart = Date.now();
     this.running = (async () => {
       try {
-        await run(this.command!, ["index", this.memoryDir, "--collection", this.collection, ...this.embedding], this.cwd, undefined, INDEX_TIMEOUT_MS);
+        await run(this.command!, ["index", this.memoryDir, "--default-collection", this.collection, ...this.embedding], this.cwd, undefined, INDEX_TIMEOUT_MS);
       } catch (error) {
         logPi(`index failed: ${(error as Error).message}`);
       } finally {
@@ -441,6 +508,9 @@ export class IndexScheduler {
  * `memsearch watch` singleton for Milvus Server deployments, where a long-lived
  * watcher is safe and catches edits made outside Pi. Embedded Lite keeps a
  * single-writer lock, so the plugin indexes on write instead (§6.6).
+ *
+ * Like the scheduler, it passes `--default-collection` so the watcher follows
+ * the same collection precedence as every other command.
  */
 export class WatchProcess {
   private child: ChildProcess | undefined;
@@ -486,7 +556,7 @@ export class WatchProcess {
       mkdirSync(stateDir(this.memoryDir), { recursive: true });
       const child = spawn(
         this.command[0],
-        [...this.command.slice(1), "watch", this.memoryDir, "--collection", this.collection, ...this.embedding],
+        [...this.command.slice(1), "watch", this.memoryDir, "--default-collection", this.collection, ...this.embedding],
         {
           cwd: this.cwd, detached: true, stdio: "ignore", windowsHide: true,
           env: { ...pythonEnv(), MEMSEARCH_NO_WATCH: "1", MEMSEARCH_DIR: stateDir(this.memoryDir) },

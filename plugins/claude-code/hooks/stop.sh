@@ -48,13 +48,9 @@ TRANSCRIPT_PATH=$(_json_val "$INPUT" "transcript_path" "")
 if [ -z "$TRANSCRIPT_PATH" ] || [ ! -f "$TRANSCRIPT_PATH" ]; then
   if [ "$PLUGIN_PLATFORM" = workbuddy ]; then
     printf '%s\n' '[memsearch] WorkBuddy Stop did not supply a readable transcript_path; no memory saved.' >&2
+  else
+    echo '[memsearch] Stop summary skipped: transcript unavailable.' >&2
   fi
-  echo '{}'
-  exit 0
-fi
-
-# Check if transcript is empty (< 3 lines = no real content)
-if [ "$PLUGIN_PLATFORM" = claude-code ] && [ "$(wc -l < "$TRANSCRIPT_PATH")" -lt 3 ]; then
   echo '{}'
   exit 0
 fi
@@ -69,35 +65,16 @@ fi
 
 if [ "$PLUGIN_PLATFORM" = workbuddy ]; then
   exchange=$(_memsearch transcript "$TRANSCRIPT_PATH" --for-summary) || { echo '{}'; exit 0; }
-  PARSED=$(_json_val "$exchange" text "")
-  LAST_USER_TURN_UUID=$(_json_val "$exchange" turn "")
 else
-  # Parse in a subshell to reuse the resolved Python command without changing
-  # this hook's state. Extract the last turn only (one question + all responses).
-  PARSED=$(source "$SCRIPT_DIR/parse-transcript.sh" "$TRANSCRIPT_PATH" 2>/dev/null || true)
-  LAST_USER_TURN_UUID=$(run_python -c "
-import json, sys
-uuid = ''
-with open(sys.argv[1], encoding='utf-8', errors='replace') as f:
-    for line in f:
-        try:
-            obj = json.loads(line)
-            if obj.get('type') != 'user' or obj.get('isMeta'):
-                continue
-            content = obj.get('message', {}).get('content')
-            if isinstance(content, str) and content.strip():
-                uuid = obj.get('uuid', '')
-                continue
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get('type') == 'text' and block.get('text', '').strip():
-                        uuid = obj.get('uuid', '')
-                        break
-        except: pass
-print(uuid)
-" "$TRANSCRIPT_PATH" 2>/dev/null || true)
+  # Capture the completed turn and its user UUID from the same transcript read.
+  exchange=$(source "$SCRIPT_DIR/parse-transcript.sh" "$TRANSCRIPT_PATH" --for-stop <<<"$INPUT") || {
+    echo '[memsearch] Stop summary skipped: could not parse transcript.' >&2
+    echo '{}'
+    exit 0
+  }
 fi
-
+PARSED=$(_json_val "$exchange" text "")
+LAST_USER_TURN_UUID=$(_json_val "$exchange" turn "")
 if [ -z "$PARSED" ] || [ "$PARSED" = "(empty transcript)" ] || [ "$PARSED" = "(no user message found)" ] || [ "$PARSED" = "(empty turn)" ]; then
   echo '{}'
   exit 0
@@ -108,7 +85,7 @@ TODAY=$(date +%Y-%m-%d)
 NOW=$(date +%H:%M)
 MEMORY_FILE="$MEMORY_DIR/$TODAY.md"
 
-# Extract session ID and last user turn UUID for progressive disclosure anchors
+# Use the transcript filename as the session ID for progressive disclosure anchors
 SESSION_ID=$(basename "$TRANSCRIPT_PATH" .jsonl)
 
 # Load summarization prompt: user custom (via config) > plugin built-in template
@@ -226,17 +203,50 @@ fi
 # content-bearing Stop of this session (SessionStart no longer writes it
 # eagerly, so sessions without summaries leave no stub journals). The
 # progressive-disclosure anchor comment doubles as the heading-written marker.
-{
-  if [ -z "$SESSION_ID" ] || ! grep -qF "session:${SESSION_ID}" "$MEMORY_FILE" 2>/dev/null; then
-    echo -e "\n## Session $NOW\n"
-  fi
-  echo "### $NOW"
-  if [ -n "$SESSION_ID" ]; then
-    echo "<!-- session:${SESSION_ID} turn:${LAST_USER_TURN_UUID} transcript:${TRANSCRIPT_PATH} -->"
-  fi
-  echo "$SUMMARY"
-  echo ""
-} >> "$MEMORY_FILE"
+# Assemble the entry before appending so concurrent Stop hooks keep each
+# heading, transcript anchor, and summary together in the daily file.
+BLOCK=""
+if [ -z "$SESSION_ID" ] || ! grep -qF "session:${SESSION_ID}" "$MEMORY_FILE" 2>/dev/null; then
+  BLOCK=$'\n'"## Session $NOW"$'\n\n'
+fi
+BLOCK="${BLOCK}### $NOW"$'\n'
+if [ -n "$SESSION_ID" ]; then
+  BLOCK="${BLOCK}<!-- session:${SESSION_ID} turn:${LAST_USER_TURN_UUID} transcript:${TRANSCRIPT_PATH} -->"$'\n'
+fi
+# Buffer stdin before one write to the shell's append-only descriptor.
+run_python -c '
+import os, sys
+if os.name == "nt":
+    import msvcrt
+    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+entry = sys.stdin.buffer.read()
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD),
+                    ("event", wintypes.HANDLE)]
+
+    # Native children inherit a position, not the MSYS append flag. Request
+    # EOF in the write itself so concurrent processes cannot overwrite entries.
+    position = Overlapped(0, 0, 0xFFFFFFFF, 0xFFFFFFFF, None)
+    count = wintypes.DWORD()
+    write = ctypes.WinDLL("kernel32", use_last_error=True).WriteFile
+    write.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                      ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(Overlapped)]
+    write.restype = wintypes.BOOL
+    if not write(msvcrt.get_osfhandle(sys.stdout.fileno()), entry, len(entry),
+                 ctypes.byref(count), ctypes.byref(position)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    written = count.value
+else:
+    written = os.write(sys.stdout.fileno(), entry)
+if written != len(entry):
+    raise OSError("Incomplete memory entry append")
+' <<<"${BLOCK}${SUMMARY}"$'\n' >> "$MEMORY_FILE"
 
 # Server mode indexes immediately instead of relying on the watch debounce.
 # Lite mode keeps the SessionStart one-shot index: restarting it after every

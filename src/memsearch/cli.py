@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from contextlib import suppress
 from pathlib import Path
 
 import click
 
-from .chunker import _HEADING_RE
+from .chunker import _HEADING_RE, _heading_lines
+from .compact import DEFAULT_OPENAI_MODEL
 from .config import (
     GLOBAL_CONFIG_PATH,
     PROJECT_CONFIG_PATH,
     ConfigEnvVarError,
+    ConfigParseError,
     MemSearchConfig,
+    PluginMaintenanceTaskConfig,
+    PluginMemoryToSkillConfig,
+    PluginPlatformConfig,
     config_to_dict,
     deep_merge,
     get_config_value,
@@ -34,10 +40,8 @@ from .index_state import (
 from .io import read_utf8_text_replace
 from .store import CollectionNotFoundError
 
-try:
-    from pymilvus.exceptions import MilvusException
-except ImportError:
-    MilvusException = Exception
+# Keep pymilvus imports in store commands. Even its exceptions module loads
+# the client and pandas on both config reads in the session-start hook.
 
 
 def _run(coro):
@@ -70,15 +74,25 @@ _PARAM_MAP = {
     "collection": "milvus.collection",
     "milvus_uri": "milvus.uri",
     "milvus_token": "milvus.token",
-    "llm_provider": "compact.llm_provider",
-    "llm_model": "compact.llm_model",
-    "prompt_file": "compact.prompt_file",
-    "llm_base_url": "compact.base_url",
-    "llm_api_key": "compact.api_key",
+    "llm_provider": "llm.provider",
+    "llm_model": "llm.model",
+    "prompt_file": "prompts.compact",
+    "llm_base_url": "llm.base_url",
+    "llm_api_key": "llm.api_key",
     "max_chunk_size": "chunking.max_chunk_size",
     "overlap_lines": "chunking.overlap_lines",
     "debounce_ms": "watch.debounce_ms",
     "reranker_model": "reranker.model",
+}
+
+# Override the matching [compact] field too, before config loading resolves
+# any env: reference in a legacy value that the flag replaces.
+_LEGACY_COMPACT_FIELDS = {
+    "llm_provider": "llm_provider",
+    "llm_model": "llm_model",
+    "prompt_file": "prompt_file",
+    "llm_base_url": "base_url",
+    "llm_api_key": "api_key",
 }
 
 
@@ -94,6 +108,8 @@ def _build_cli_overrides(**kwargs) -> dict:
             continue
         section, field = dotted_key.split(".")
         result.setdefault(section, {})[field] = val
+        if param in _LEGACY_COMPACT_FIELDS:
+            result.setdefault("compact", {})[_LEGACY_COMPACT_FIELDS[param]] = val
     return result
 
 
@@ -190,7 +206,13 @@ class _MemSearchGroup(click.Group):
 
     def main(self, *args, **kwargs):
         _configure_cli_streams()
-        return super().main(*args, **kwargs)
+        try:
+            return super().main(*args, **kwargs)
+        except ConfigParseError as exc:
+            # Malformed user config is a fixable mistake, not a crash: report it
+            # once for every command instead of printing a parser traceback.
+            click.echo(f"Configuration error: {exc}", err=True)
+            raise SystemExit(1) from None
 
 
 def _common_options(f):
@@ -267,6 +289,8 @@ def index(
     description: str | None,
 ) -> None:
     """Index markdown files from PATHS."""
+    from pymilvus.exceptions import MilvusException
+
     from .core import MemSearch
 
     state_path = resolve_index_state_path(paths)
@@ -345,7 +369,7 @@ def index(
     "--source-prefix",
     default=None,
     type=click.Path(),
-    help="Only search chunks whose source path starts with this prefix.",
+    help="Filter by literal path prefix. End with / to scope a directory even if it is missing locally.",
 )
 @_common_options
 @click.option("--reranker-model", default=None, help="Cross-encoder model for reranking (empty string disables).")
@@ -367,6 +391,8 @@ def search(
     json_output: bool,
 ) -> None:
     """Search indexed memory for QUERY."""
+    from pymilvus.exceptions import MilvusException
+
     from .core import MemSearch
 
     cfg = _safe_resolve_config(
@@ -463,6 +489,8 @@ def expand(
 
     Part of the progressive disclosure workflow (search -> expand -> transcript).
     """
+    from pymilvus.exceptions import MilvusException
+
     from .store import MilvusStore
 
     cfg = _safe_resolve_config(
@@ -503,7 +531,11 @@ def expand(
             click.echo(f"Source file not found: {source}", err=True)
             sys.exit(1)
 
-        all_lines = read_utf8_text_replace(source_path).splitlines()
+        # Chunk line numbers count "\n" only. str.splitlines() also breaks on form
+        # feeds, U+2028 and others, which would shift every line after them.
+        all_lines = re.split(r"\r?\n", read_utf8_text_replace(source_path))
+        if not all_lines[-1]:
+            all_lines.pop()
         if start_line > len(all_lines):
             click.echo(
                 f"Warning: chunk start_line {start_line} is past the end of {source} "
@@ -520,9 +552,11 @@ def expand(
             # Show N lines before/after the chunk
             ctx_start = max(0, start_line - 1 - lines)
             ctx_end = min(len(all_lines), end_line + lines)
-            expanded = "\n".join(all_lines[ctx_start:ctx_end])
+            window = all_lines[ctx_start:ctx_end]
+            expanded = "\n".join(window)
             expanded_start = ctx_start + 1
             expanded_end = ctx_end
+            anchor_text = _chunk_anchor_context(window, start_line - expanded_start)
         else:
             # Show full section under the same heading
             expanded, expanded_start, expanded_end = _extract_section(
@@ -530,13 +564,12 @@ def expand(
                 start_line,
                 heading_level,
             )
+            anchor_text = expanded
 
-        # Parse any anchor comments in the expanded text
-        import re
-
+        # Paths may contain spaces. Pi can also emit an empty path before the closing delimiter.
         anchor_match = re.search(
-            r"<!--\s*session:(\S+)\s+turn:(\S+)\s+transcript:(\S+)\s*-->",
-            expanded,
+            r"<!--\s*session:(\S+)\s+turn:(\S+)\s+transcript:(?!-->)(\S.*?)\s*-->",
+            anchor_text,
         )
         anchor = {}
         if anchor_match:
@@ -577,6 +610,21 @@ def expand(
             store.close()
 
 
+def _chunk_anchor_context(window: list[str], offset: int) -> str:
+    """Keep neighboring turns visible in --lines without borrowing their transcript anchors."""
+    if not 0 <= offset < len(window):
+        return ""
+    # The chunker starts a new section at every heading, regardless of depth.
+    heading_lines = _heading_lines(window)
+    start = offset
+    while start > 0 and not _HEADING_RE.match(heading_lines[start]):
+        start -= 1
+    end = offset + 1
+    while end < len(window) and not _HEADING_RE.match(heading_lines[end]):
+        end += 1
+    return "\n".join(window[start:end])
+
+
 def _extract_section(
     all_lines: list[str],
     start_line: int,
@@ -585,26 +633,30 @@ def _extract_section(
     """Extract the full section containing the chunk.
 
     Walks backward to find the section heading, then forward to the next
-    heading of equal or higher level (or EOF).
+    heading of equal or higher level (or EOF). A preamble spans the lines
+    before the first heading. In a headingless file, expand from the chunk
+    to EOF.
     """
     # Find section start — walk backward to the heading, starting at the
     # chunk's own first line (clamped in case the file shrank since indexing)
+    heading_lines = _heading_lines(all_lines)
     section_start = start_line - 1  # 0-indexed
     if heading_level > 0:
         for i in range(min(start_line, len(all_lines)) - 1, -1, -1):
-            m = _HEADING_RE.match(all_lines[i])
+            m = _HEADING_RE.match(heading_lines[i])
             if m and len(m.group(1)) <= heading_level:
                 section_start = i
                 break
 
     # Find section end — walk forward to the next heading of same or higher level
     section_end = len(all_lines)
-    if heading_level > 0:
-        for i in range(start_line, len(all_lines)):
-            m = _HEADING_RE.match(all_lines[i])
-            if m and len(m.group(1)) <= heading_level:
-                section_end = i
-                break
+    for i in range(start_line, len(all_lines)):
+        m = _HEADING_RE.match(heading_lines[i])
+        if m and (heading_level == 0 or len(m.group(1)) <= heading_level):
+            section_end = i
+            if heading_level == 0:
+                section_start = 0
+            break
 
     content = "\n".join(all_lines[section_start:section_end])
     return content, section_start + 1, section_end
@@ -641,7 +693,10 @@ def watch(
     description: str | None,
 ) -> None:
     """Watch PATHS for markdown changes and auto-index."""
+    from pymilvus.exceptions import MilvusException
+
     from .core import MemSearch
+    from .watcher import _WatchSession
 
     state_path = resolve_index_state_path(paths)
     cfg = _safe_resolve_config(
@@ -661,6 +716,7 @@ def watch(
     )
     ms = None
     watcher = None
+    session = _WatchSession()
     try:
         record_index_started(
             state_path,
@@ -679,8 +735,8 @@ def watch(
             description=description or "",
         )
 
-        # Initial index: ensure existing files are indexed before watching
-        report = _run(ms.index_with_report())
+        # The first live change reuses the embedding client from this scan.
+        report = session.loop.run_until_complete(ms.index_with_report())
         record_index_report(
             state_path,
             report,
@@ -708,7 +764,7 @@ def watch(
             )
 
         click.echo(f"Watching {len(paths)} path(s) for changes... (Ctrl+C to stop)")
-        watcher = ms.watch(on_event=_on_event, on_error=_on_error, debounce_ms=cfg.watch.debounce_ms)
+        watcher = ms.watch(on_event=_on_event, on_error=_on_error, debounce_ms=cfg.watch.debounce_ms, _session=session)
         while True:
             import time
 
@@ -739,6 +795,7 @@ def watch(
     finally:
         if watcher is not None:
             watcher.stop()
+        session.close()
         if ms is not None:
             ms.close()
 
@@ -775,6 +832,8 @@ def compact(
     milvus_token: str | None,
 ) -> None:
     """Compress stored memories into a summary."""
+    from pymilvus.exceptions import MilvusException
+
     from .core import MemSearch
 
     cfg = _safe_resolve_config(
@@ -797,13 +856,13 @@ def compact(
     )
 
     prompt_template = prompt
-    # Resolve prompt: CLI --prompt > prompts.compact > compact.prompt_file > built-in
+    # Resolve prompt: --prompt > --prompt-file > prompts.compact > compact.prompt_file > built-in
     if not prompt_template and cfg.prompts.compact:
         prompt_template = Path(cfg.prompts.compact).expanduser().read_text(encoding="utf-8")
     if not prompt_template and cfg.compact.prompt_file:
         prompt_template = Path(cfg.compact.prompt_file).read_text(encoding="utf-8")
 
-    # Resolve LLM settings: [llm] > [compact] (deprecated) > defaults
+    # Resolve LLM settings: --llm-* flags > [llm] > [compact] (deprecated) > defaults
     eff_provider = cfg.llm.provider or cfg.compact.llm_provider
     eff_model = cfg.llm.model or cfg.compact.llm_model or None
     eff_base_url = cfg.llm.base_url or cfg.compact.base_url or None
@@ -908,6 +967,8 @@ def stats(
     milvus_token: str | None,
 ) -> None:
     """Show statistics about the index."""
+    from pymilvus.exceptions import MilvusException
+
     from .store import MilvusStore
 
     cfg = _safe_resolve_config(
@@ -956,6 +1017,8 @@ def reset(
     milvus_token: str | None,
 ) -> None:
     """Drop all indexed data."""
+    from pymilvus.exceptions import MilvusException
+
     from .store import MilvusStore
 
     cfg = _safe_resolve_config(
@@ -992,6 +1055,136 @@ def reset(
 @cli.group("config")
 def config_group() -> None:
     """Manage memsearch configuration."""
+
+
+# Platforms the global wizard offers. Plugin configuration is opt-in per
+# platform, so this list only controls the prompts — never mandatory settings.
+_WIZARD_PLATFORMS: tuple[tuple[str, str, str], ...] = (
+    ("claude-code", "claude_code", "Claude Code"),
+    ("codex", "codex", "Codex"),
+    ("opencode", "opencode", "OpenCode"),
+    ("openclaw", "openclaw", "OpenClaw"),
+    ("antigravity", "antigravity", "Antigravity"),
+    ("pi", "pi", "Pi"),
+)
+
+# Platforms offered memory-to-skill configuration by this wizard.
+_MEMORY_TO_SKILL_PLATFORMS = frozenset({"antigravity", "pi"})
+
+# Antigravity's native summarizer/maintenance default model.
+_ANTIGRAVITY_NATIVE_MODEL = "gemini-4-hydrogen-low"
+
+
+def _existing_platform_section(existing: dict, key: str) -> dict:
+    """Return the raw config-file section for one plugin platform."""
+    plugins = existing.get("plugins")
+    if not isinstance(plugins, dict):
+        return {}
+    section = plugins.get(key)
+    return section if isinstance(section, dict) else {}
+
+
+def _existing_task_section(existing: dict, key: str, task_name: str) -> dict:
+    """Return the raw config-file section for one plugin task."""
+    task = _existing_platform_section(existing, key).get(task_name)
+    return task if isinstance(task, dict) else {}
+
+
+def _summarize_configured(section: dict) -> bool:
+    """Whether the config file already opts this platform into summarize routing."""
+    summarize = section.get("summarize")
+    return isinstance(summarize, dict) and bool(summarize)
+
+
+def _maintenance_configured(section: dict) -> bool:
+    """Whether the config file already enables a maintenance task for this platform."""
+    return any(
+        isinstance(section.get(task_name), dict) and bool(section[task_name].get("enabled"))
+        for task_name in ("project_review", "user_profile", "memory_to_skill")
+    )
+
+
+def _plugin_model_default(platform_key: str, provider: str, model: str) -> str:
+    """Default model suggestion, keeping Antigravity's native default visible."""
+    if model:
+        return model
+    if platform_key == "antigravity" and provider in {"", "native"}:
+        return _ANTIGRAVITY_NATIVE_MODEL
+    return ""
+
+
+def _prompt_plugin_summarize(platform_key: str, label: str, platform_cfg: PluginPlatformConfig) -> dict:
+    """Prompt for one platform's summarize routing; a disabled summary skips provider/model."""
+    summarize = platform_cfg.summarize
+    section: dict = {}
+    section["enabled"] = click.confirm(
+        f"  {label} automatic summaries enabled",
+        default=summarize.enabled,
+    )
+    if not section["enabled"]:
+        return section
+    provider_default = summarize.provider or ("native" if platform_key in {"antigravity", "pi"} else "")
+    section["provider"] = click.prompt(f"  {label} summarize provider", default=provider_default)
+    section["model"] = click.prompt(
+        f"  {label} summarize model",
+        default=_plugin_model_default(platform_key, section["provider"], summarize.model),
+    )
+    return section
+
+
+def _prompt_maintenance_task(
+    platform_key: str,
+    platform_label: str,
+    task_label: str,
+    task_cfg: PluginMaintenanceTaskConfig,
+    existing_task: dict,
+) -> dict | None:
+    """Prompt for one maintenance task; a disabled task skips its detail settings.
+
+    A disabled task that was not enabled before returns ``None`` so the config
+    file stays free of no-op ``enabled = false`` tables.
+    """
+    prefix = f"  {platform_label} {task_label}"
+    section: dict = {}
+    section["enabled"] = click.confirm(f"{prefix} enabled", default=task_cfg.enabled)
+    if not section["enabled"]:
+        return section if existing_task.get("enabled") else None
+    section["provider"] = click.prompt(f"{prefix} provider", default=task_cfg.provider)
+    section["model"] = click.prompt(
+        f"{prefix} model",
+        default=_plugin_model_default(platform_key, section["provider"], task_cfg.model),
+    )
+    section["min_interval_hours"] = click.prompt(
+        f"{prefix} min interval hours", default=task_cfg.min_interval_hours, type=int
+    )
+    section["input_dir"] = click.prompt(f"{prefix} input dir", default=task_cfg.input_dir)
+    section["output_file"] = click.prompt(f"{prefix} output file", default=task_cfg.output_file)
+    return section
+
+
+def _prompt_memory_to_skill(
+    platform_key: str,
+    platform_label: str,
+    task_cfg: PluginMemoryToSkillConfig,
+    existing_task: dict,
+) -> dict | None:
+    """Prompt for one platform's memory-to-skill task; disabled skips detail settings."""
+    prefix = f"  {platform_label} memory to skill"
+    section: dict = {}
+    section["enabled"] = click.confirm(f"{prefix} enabled", default=task_cfg.enabled)
+    if not section["enabled"]:
+        return section if existing_task.get("enabled") else None
+    section["provider"] = click.prompt(f"{prefix} provider", default=task_cfg.provider)
+    section["model"] = click.prompt(
+        f"{prefix} model",
+        default=_plugin_model_default(platform_key, section["provider"], task_cfg.model),
+    )
+    section["min_interval_hours"] = click.prompt(
+        f"{prefix} min interval hours", default=task_cfg.min_interval_hours, type=int
+    )
+    section["input_dir"] = click.prompt(f"{prefix} input dir", default=task_cfg.input_dir)
+    section["min_occurrences"] = click.prompt(f"{prefix} min occurrences", default=task_cfg.min_occurrences, type=int)
+    return section
 
 
 @config_group.command("init")
@@ -1036,7 +1229,7 @@ def config_init(project: bool) -> None:
         result["chunking"]["max_chunk_size"] = click.prompt(
             "  Max chunk size (chars)",
             default=current.chunking.max_chunk_size,
-            type=int,
+            type=click.IntRange(min=1),
         )
         result["chunking"]["overlap_lines"] = click.prompt(
             "  Overlap lines",
@@ -1092,14 +1285,14 @@ def config_init(project: bool) -> None:
         default=current.embedding.provider,
     )
     _emb_provider = result["embedding"]["provider"]
+    result["embedding"]["base_url"] = click.prompt(
+        "  Base URL (empty for default, or env:VAR_NAME)",
+        default=current.embedding.base_url,
+    )
     _emb_model_default = current.embedding.model or _embedding_defaults.get(_emb_provider, "")
     result["embedding"]["model"] = click.prompt(
         "  Model",
         default=_emb_model_default,
-    )
-    result["embedding"]["base_url"] = click.prompt(
-        "  Base URL (empty for default, or env:VAR_NAME)",
-        default=current.embedding.base_url,
     )
     result["embedding"]["api_key"] = click.prompt(
         "  API key (empty for env default, or env:VAR_NAME)",
@@ -1112,7 +1305,7 @@ def config_init(project: bool) -> None:
     result["chunking"]["max_chunk_size"] = click.prompt(
         "  Max chunk size (chars)",
         default=current.chunking.max_chunk_size,
-        type=int,
+        type=click.IntRange(min=1),
     )
     result["chunking"]["overlap_lines"] = click.prompt(
         "  Overlap lines",
@@ -1135,7 +1328,7 @@ def config_init(project: bool) -> None:
     click.echo("\n── LLM (for memsearch compact) ──")
     click.echo("  Plugin summarization uses plugins.<platform>.summarize.model.")
     _llm_defaults = {
-        "openai": "gpt-5-mini",
+        "openai": DEFAULT_OPENAI_MODEL,
         "anthropic": "claude-sonnet-5-5",
         "gemini": "gemini-3-flash-preview",
     }
@@ -1145,155 +1338,75 @@ def config_init(project: bool) -> None:
         default=current.llm.provider,
     )
     _llm_provider = result["llm"]["provider"]
+    result["llm"]["base_url"] = click.prompt(
+        "  Base URL (empty for default, or env:VAR_NAME)",
+        default=current.llm.base_url,
+    )
     _llm_model_default = current.llm.model or _llm_defaults.get(_llm_provider, "")
     result["llm"]["model"] = click.prompt(
         "  Model",
         default=_llm_model_default,
-    )
-    result["llm"]["base_url"] = click.prompt(
-        "  Base URL (empty for default, or env:VAR_NAME)",
-        default=current.llm.base_url,
     )
     result["llm"]["api_key"] = click.prompt(
         "  API key (empty for env default, or env:VAR_NAME)",
         default=current.llm.api_key,
     )
 
-    # Plugin summarize model overrides
+    # Plugin summarize routing is opt-in: only the platforms the user opts into
+    # are written back, so unused platforms never block the wizard and their
+    # existing settings survive the deep merge below untouched.
     click.echo("\n── Plugin summarize routing ──")
     click.echo("  Leave provider empty/native to keep each plugin's current native summarizer.")
-    result["plugins"] = {
-        "claude-code": {"summarize": {}, "project_review": {}, "user_profile": {}},
-        "codex": {"summarize": {}, "project_review": {}, "user_profile": {}},
-        "opencode": {"summarize": {}, "project_review": {}, "user_profile": {}},
-        "openclaw": {"summarize": {}, "project_review": {}, "user_profile": {}},
-        "antigravity": {"summarize": {}, "project_review": {}, "user_profile": {}, "memory_to_skill": {}},
-        "pi": {"summarize": {}, "project_review": {}, "user_profile": {}, "memory_to_skill": {}},
-    }
-    result["plugins"]["claude-code"]["summarize"]["enabled"] = click.confirm(
-        "  Claude Code automatic summaries enabled",
-        default=current.plugins.claude_code.summarize.enabled,
-    )
-    result["plugins"]["claude-code"]["summarize"]["provider"] = click.prompt(
-        "  Claude Code summarize provider",
-        default=current.plugins.claude_code.summarize.provider,
-    )
-    result["plugins"]["claude-code"]["summarize"]["model"] = click.prompt(
-        "  Claude Code summarize model",
-        default=current.plugins.claude_code.summarize.model,
-    )
-    result["plugins"]["codex"]["summarize"]["enabled"] = click.confirm(
-        "  Codex automatic summaries enabled",
-        default=current.plugins.codex.summarize.enabled,
-    )
-    result["plugins"]["codex"]["summarize"]["provider"] = click.prompt(
-        "  Codex summarize provider",
-        default=current.plugins.codex.summarize.provider,
-    )
-    result["plugins"]["codex"]["summarize"]["model"] = click.prompt(
-        "  Codex summarize model",
-        default=current.plugins.codex.summarize.model,
-    )
-    result["plugins"]["opencode"]["summarize"]["enabled"] = click.confirm(
-        "  OpenCode automatic summaries enabled",
-        default=current.plugins.opencode.summarize.enabled,
-    )
-    result["plugins"]["opencode"]["summarize"]["provider"] = click.prompt(
-        "  OpenCode summarize provider",
-        default=current.plugins.opencode.summarize.provider,
-    )
-    result["plugins"]["opencode"]["summarize"]["model"] = click.prompt(
-        "  OpenCode summarize model",
-        default=current.plugins.opencode.summarize.model,
-    )
-    result["plugins"]["openclaw"]["summarize"]["enabled"] = click.confirm(
-        "  OpenClaw automatic summaries enabled",
-        default=current.plugins.openclaw.summarize.enabled,
-    )
-    result["plugins"]["openclaw"]["summarize"]["provider"] = click.prompt(
-        "  OpenClaw summarize provider",
-        default=current.plugins.openclaw.summarize.provider,
-    )
-    result["plugins"]["openclaw"]["summarize"]["model"] = click.prompt(
-        "  OpenClaw summarize model",
-        default=current.plugins.openclaw.summarize.model,
-    )
-    antigravity = current.plugins.antigravity
-    section = result["plugins"]["antigravity"]["summarize"]
-    section["enabled"] = click.confirm(
-        "  Antigravity automatic summaries enabled", default=antigravity.summarize.enabled
-    )
-    section["provider"] = click.prompt(
-        "  Antigravity summarize provider", default=antigravity.summarize.provider or "native"
-    )
-    section["model"] = click.prompt(
-        "  Antigravity summarize model",
-        default=antigravity.summarize.model
-        or ("gemini-4-hydrogen-low" if section["provider"] in {"", "native"} else ""),
-    )
-    pi = current.plugins.pi
-    section = result["plugins"]["pi"]["summarize"]
-    section["enabled"] = click.confirm("  Pi automatic summaries enabled", default=pi.summarize.enabled)
-    section["provider"] = click.prompt("  Pi summarize provider", default=pi.summarize.provider or "native")
-    # Pi summarizes in-process with the session model by default; a model here
-    # is an optional cheaper override, so it stays empty unless the user asks.
-    section["model"] = click.prompt("  Pi summarize model", default=pi.summarize.model)
+    click.echo("  Only platforms you opt into are written; skipped platforms keep their current settings.")
+    result["plugins"] = {}
+    for key, attr, label in _WIZARD_PLATFORMS:
+        if not click.confirm(
+            f"  Configure {label} summarize routing?",
+            default=_summarize_configured(_existing_platform_section(existing, key)),
+        ):
+            continue
+        platform_cfg = getattr(current.plugins, attr)
+        result["plugins"].setdefault(key, {})["summarize"] = _prompt_plugin_summarize(key, label, platform_cfg)
 
     click.echo("\n── Advanced maintenance ──")
     click.echo("  Disabled by default. Configure provider/model if you enable these tasks.")
-    for key, label, current_platform in [
-        ("claude-code", "Claude Code", current.plugins.claude_code),
-        ("codex", "Codex", current.plugins.codex),
-        ("opencode", "OpenCode", current.plugins.opencode),
-        ("openclaw", "OpenClaw", current.plugins.openclaw),
-        ("antigravity", "Antigravity", antigravity),
-        ("pi", "Pi", pi),
-    ]:
-        for task_name, task_label in [("project_review", "project review"), ("user_profile", "user profile")]:
-            task = getattr(current_platform, task_name)
-            section = result["plugins"][key][task_name]
-            section["enabled"] = click.confirm(f"  {label} {task_label} enabled", default=task.enabled)
-            section["provider"] = click.prompt(f"  {label} {task_label} provider", default=task.provider)
-            section["model"] = click.prompt(
-                f"  {label} {task_label} model",
-                default=task.model
-                or ("gemini-4-hydrogen-low" if key == "antigravity" and section["provider"] in {"", "native"} else ""),
-            )
-            section["min_interval_hours"] = click.prompt(
-                f"  {label} {task_label} min interval hours",
-                default=task.min_interval_hours,
-                type=int,
-            )
-            section["input_dir"] = click.prompt(f"  {label} {task_label} input dir", default=task.input_dir)
-            section["output_file"] = click.prompt(f"  {label} {task_label} output file", default=task.output_file)
-
-    task = antigravity.memory_to_skill
-    section = result["plugins"]["antigravity"]["memory_to_skill"]
-    section["enabled"] = click.confirm("  Antigravity memory to skill enabled", default=task.enabled)
-    section["provider"] = click.prompt("  Antigravity memory to skill provider", default=task.provider)
-    section["model"] = click.prompt(
-        "  Antigravity memory to skill model",
-        default=task.model or ("gemini-4-hydrogen-low" if section["provider"] in {"", "native"} else ""),
+    click.echo("  Disabled tasks skip their remaining settings and keep any existing values.")
+    maintenance_configured = any(
+        _maintenance_configured(_existing_platform_section(existing, key)) for key, _attr, _label in _WIZARD_PLATFORMS
     )
-    section["min_interval_hours"] = click.prompt(
-        "  Antigravity memory to skill min interval hours", default=task.min_interval_hours, type=int
-    )
-    section["input_dir"] = click.prompt("  Antigravity memory to skill input dir", default=task.input_dir)
-    section["min_occurrences"] = click.prompt(
-        "  Antigravity memory to skill min occurrences", default=task.min_occurrences, type=int
-    )
-    task = pi.memory_to_skill
-    section = result["plugins"]["pi"]["memory_to_skill"]
-    section["enabled"] = click.confirm("  Pi memory to skill enabled", default=task.enabled)
-    section["provider"] = click.prompt("  Pi memory to skill provider", default=task.provider)
-    section["model"] = click.prompt("  Pi memory to skill model", default=task.model)
-    section["min_interval_hours"] = click.prompt(
-        "  Pi memory to skill min interval hours", default=task.min_interval_hours, type=int
-    )
-    section["input_dir"] = click.prompt("  Pi memory to skill input dir", default=task.input_dir)
-    section["min_occurrences"] = click.prompt(
-        "  Pi memory to skill min occurrences", default=task.min_occurrences, type=int
-    )
+    if click.confirm("  Configure advanced maintenance?", default=maintenance_configured):
+        for key, attr, label in _WIZARD_PLATFORMS:
+            if not click.confirm(
+                f"  Configure {label} maintenance?",
+                default=_maintenance_configured(_existing_platform_section(existing, key)),
+            ):
+                continue
+            platform_cfg = getattr(current.plugins, attr)
+            task_results: dict[str, dict] = {}
+            for task_name, task_label in (
+                ("project_review", "project review"),
+                ("user_profile", "user profile"),
+            ):
+                task_result = _prompt_maintenance_task(
+                    key,
+                    label,
+                    task_label,
+                    getattr(platform_cfg, task_name),
+                    _existing_task_section(existing, key, task_name),
+                )
+                if task_result is not None:
+                    task_results[task_name] = task_result
+            if key in _MEMORY_TO_SKILL_PLATFORMS:
+                task_result = _prompt_memory_to_skill(
+                    key,
+                    label,
+                    platform_cfg.memory_to_skill,
+                    _existing_task_section(existing, key, "memory_to_skill"),
+                )
+                if task_result is not None:
+                    task_results["memory_to_skill"] = task_result
+            if task_results:
+                result["plugins"].setdefault(key, {}).update(task_results)
 
     # Prompts
     click.echo("\n── Prompts ──")
@@ -1334,6 +1447,9 @@ def config_set(key: str, value: str, project: bool) -> None:
         set_config_value(key, value, project=project)
         target = PROJECT_CONFIG_PATH if project else GLOBAL_CONFIG_PATH
         click.echo(f"Set {key} = {value} in {target}")
+    except ConfigParseError:
+        # Reported centrally by _MemSearchGroup with the file and parser details.
+        raise
     except (KeyError, ValueError) as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
@@ -1550,7 +1666,7 @@ def skills_install(name: str, paths: tuple[str, ...]) -> None:
 
 @cli.command("transcript")
 @click.argument("path", type=click.Path())
-@click.option("--turn", "-t", default=None, help="Target turn/session id (prefix match); shows surrounding context.")
+@click.option("--turn", "-t", default=None, help="Turn ID or unique prefix. Numeric step IDs must match exactly.")
 @click.option("--context", "-c", default=3, type=int, help="Turns of context to show before/after --turn.")
 @click.option("--json-output", "-j", is_flag=True, help="Output as JSON.")
 @click.option("--for-summary", is_flag=True, hidden=True)
@@ -1578,7 +1694,10 @@ def transcript_cmd(path: str, turn: str | None, context: int, json_output: bool,
     if for_summary:
         click.echo(json.dumps(transcript_mod.last_exchange(turns), ensure_ascii=False))
         return
-    turns = transcript_mod.select_turns(turns, turn, context)
+    try:
+        turns = transcript_mod.select_turns(turns, turn, context)
+    except ValueError as e:
+        raise click.ClickException(str(e)) from None
     if json_output:
         payload = [
             {

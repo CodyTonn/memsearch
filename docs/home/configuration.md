@@ -196,12 +196,26 @@ named provider and point a plugin at it:
 
 ```bash
 memsearch config set llm.providers.openai.type openai
-memsearch config set llm.providers.openai.model gpt-5-mini
+memsearch config set llm.providers.openai.model gpt-6-luna
 memsearch config set llm.providers.openai.api_key env:OPENAI_API_KEY
 memsearch config set plugins.codex.summarize.provider openai
 ```
 
 For WorkBuddy, select the same provider with `memsearch config set plugins.workbuddy.summarize.provider openai`. See [WorkBuddy setup](../platforms/workbuddy.md).
+
+OpenAI API summaries, compaction, and maintenance default to `gpt-6-luna`.
+MemSearch sends `reasoning_effort="none"` for this model, including maintenance
+tool calls through Chat Completions. Explicit model settings take precedence.
+
+If an existing configuration pins `gpt-5-mini` (retiring December 11, 2026), update the relevant
+`llm.model`, `llm.providers.<name>.model`, or `plugins.<platform>.<task>.model`
+setting to `gpt-6-luna`. Older configurations may also set `compact.llm_model`.
+For example, when the provider is named `openai`:
+
+```bash
+memsearch config set llm.model gpt-6-luna
+memsearch config set llm.providers.openai.model gpt-6-luna
+```
 
 You can disable automatic capture for a platform globally while keeping the
 plugin installed:
@@ -281,10 +295,15 @@ reference it from the task:
 
 ```bash
 memsearch config set llm.providers.openai.type openai
-memsearch config set llm.providers.openai.model gpt-5-mini
+memsearch config set llm.providers.openai.model gpt-6-luna
 memsearch config set llm.providers.openai.api_key env:OPENAI_API_KEY
 memsearch config set plugins.codex.project_review.provider openai
 ```
+
+For API providers with tool support, maintenance can expand indexed Markdown
+in the task's input directory and read turns referenced by the supplied journals.
+MemSearch verifies the session and project before reading a transcript. If it
+cannot verify a reference, the task can still use the journal summary.
 
 Custom maintenance prompts are configured globally. Prefer absolute paths for
 shared prompt files:

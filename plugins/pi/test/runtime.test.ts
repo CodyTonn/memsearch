@@ -1,15 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_PI_CONFIG,
+  IndexScheduler,
   embeddingArgs,
   isRemoteMilvus,
+  logDay,
+  logPi,
+  logTimestamp,
   memoryPath,
   parsePiConfig,
   redacted,
+  resolveEffectiveCollection,
   stateDir,
 } from "../runtime.ts";
 import { SCOPE_ERROR, allowedRoots, resolveInScope } from "../scope.ts";
@@ -42,6 +47,18 @@ test("the config parser accepts documented keys and coerces types", () => {
   assert.equal(config.summarizeProvider, "anthropic");
   assert.equal(config.summarizeModel, "claude-haiku");
   assert.equal(config.summarizeMaxInputChars, 4000);
+  assert.equal(config.summarizeEnabled, true);
+});
+
+test("summarize.enabled and the shared [prompts] summarize template drive capture", () => {
+  const disabled = parsePiConfig({ plugins: { pi: { summarize: { enabled: false } } } });
+  assert.equal(disabled.summarizeEnabled, false);
+  // `[prompts] summarize` is the one template setting every platform shares.
+  const configured = parsePiConfig({ prompts: { summarize: "~/.memsearch/summarize.txt" } });
+  assert.equal(configured.summarizePrompt, "~/.memsearch/summarize.txt");
+  // The plugin never had its own `summarize.prompt`; a stale key is ignored.
+  const stale = parsePiConfig({ plugins: { pi: { summarize: { prompt: "old.txt" } } } });
+  assert.equal(stale.summarizePrompt, "");
 });
 
 test("TOML booleans and boolean-ish strings both parse", () => {
@@ -167,4 +184,126 @@ test("allowed roots include the project and Pi's session store", t => {
   assert.deepEqual(allowedRoots(scope, sessions), [root, sessions]);
   // Without an explicit session dir the default Pi store stays allowed.
   assert.deepEqual(allowedRoots(scope), [root, join(homedir(), ".pi", "agent", "sessions")]);
+});
+
+/** A stand-in CLI that records its argv and prints a collection. */
+function fakeCli(): { command: [string]; dir: string; args(): string[] } {
+  const dir = mkdtempSync(join(tmpdir(), "memsearch-cli-"));
+  const path = join(dir, "memsearch");
+  writeFileSync(
+    path,
+    `#!/bin/sh
+printf '%s\\n' "$@" > "${dir}/args.txt"
+if [ "$1" = "config" ]; then
+  echo "\${FAKE_COLLECTION:-}"
+fi
+`,
+  );
+  chmodSync(path, 0o755);
+  return {
+    command: [path],
+    dir,
+    args: () => readFileSync(join(dir, "args.txt"), "utf-8").trim().split("\n"),
+  };
+}
+
+test("index and watch pass --default-collection so an explicit collection wins", async () => {
+  const cli = fakeCli();
+  try {
+    const scheduler = new IndexScheduler(cli.command, cli.dir, "ms_repo_1a2b3c4d", "/repo/.memsearch/memory", ["--provider", "onnx"], {
+      debounceMs: 0,
+      minIntervalMs: 0,
+    });
+    await scheduler.flush();
+    const args = cli.args();
+    assert.equal(args[0], "index");
+    assert.equal(args.includes("--collection"), false);
+    assert.equal(args[args.indexOf("--default-collection") + 1], "ms_repo_1a2b3c4d");
+  } finally {
+    rmSync(cli.dir, { recursive: true, force: true });
+  }
+});
+
+test("diagnostic logs use the local clock, not UTC", () => {
+  const previous = process.env.TZ;
+  process.env.TZ = "Asia/Shanghai";
+  try {
+    // 02:50:59.077Z is 10:50:59.077 in UTC+8 — the exact shape of the bug report.
+    const instant = new Date("2026-12-08T02:50:59.077Z");
+    assert.equal(logDay(instant), "2026-12-08");
+    assert.equal(logTimestamp(instant), "2026-12-08T10:50:59.077+08:00");
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test("log files roll over at local midnight, not the UTC boundary", () => {
+  const previous = process.env.TZ;
+  process.env.TZ = "Asia/Shanghai";
+  try {
+    // 2026-12-07T23:30Z is already 2026-12-08 07:30 locally.
+    const instant = new Date("2026-12-07T23:30:00.000Z");
+    assert.equal(logDay(instant), "2026-12-08");
+    assert.equal(logTimestamp(instant), "2026-12-08T07:30:00.000+08:00");
+
+    // A negative offset still formats with an explicit sign and real hours.
+    process.env.TZ = "America/New_York";
+    const west = new Date("2026-12-08T02:50:59.077Z");
+    assert.equal(logDay(west), "2026-12-07");
+    assert.equal(logTimestamp(west), "2026-12-07T21:50:59.077-05:00");
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test("logPi writes one local-day file with a local timestamp", () => {
+  const previousTz = process.env.TZ;
+  const previousHome = process.env.HOME;
+  const home = mkdtempSync(join(tmpdir(), "memsearch-log-home-"));
+  process.env.HOME = home;
+  process.env.TZ = "Asia/Shanghai";
+  try {
+    // Freeze the instant so the file name and the stamp cannot disagree across midnight.
+    const now = new Date("2026-12-08T02:50:59.077Z");
+    logPi("maintenance pass scheduled", now);
+    logPi("index failed", now);
+
+    const day = "2026-12-08";
+    const body = readFileSync(join(home, ".memsearch", "logs", `pi-${day}.log`), "utf8");
+    const lines = body.trimEnd().split("\n");
+    assert.deepEqual(lines, [
+      "2026-12-08T10:50:59.077+08:00 maintenance pass scheduled",
+      "2026-12-08T10:50:59.077+08:00 index failed",
+    ]);
+    assert.equal(body.includes("Z "), false);
+  } finally {
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the displayed collection follows the CLI's precedence", async () => {
+  const cli = fakeCli();
+  try {
+    process.env.FAKE_COLLECTION = "user_collection";
+    assert.equal(await resolveEffectiveCollection(cli.command, cli.dir, "ms_repo_1a2b3c4d"), "user_collection");
+    const args = cli.args();
+    assert.deepEqual(args.slice(0, 4), ["config", "get", "milvus.collection", "--default-collection"]);
+    assert.equal(args[4], "ms_repo_1a2b3c4d");
+
+    // No config file: the CLI falls back to the derived name we passed.
+    process.env.FAKE_COLLECTION = "";
+    assert.equal(await resolveEffectiveCollection(cli.command, cli.dir, "ms_repo_1a2b3c4d"), "ms_repo_1a2b3c4d");
+
+    // A missing CLI must not break status output.
+    assert.equal(await resolveEffectiveCollection(undefined, cli.dir, "ms_repo_1a2b3c4d"), "ms_repo_1a2b3c4d");
+  } finally {
+    delete process.env.FAKE_COLLECTION;
+    rmSync(cli.dir, { recursive: true, force: true });
+  }
 });

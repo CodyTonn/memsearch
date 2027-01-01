@@ -33,7 +33,7 @@
 
 ## 📰 What's New
 
-- **Antigravity support** — automatic memory capture with Hydrogen Low summaries, progressive recall, and optional background maintenance. See the [setup guide](docs/platforms/antigravity/installation.md).
+- **Antigravity and Pi support** — automatic memory capture, progressive recall, and optional background maintenance. Setup guides: [Antigravity](docs/platforms/antigravity/installation.md) · [Pi](docs/platforms/pi/installation.md).
 
 - **Optional Jev reranking** — rerank memory search results with Jev through the TypeSafe API, with no local model download. See [configuration](docs/home/configuration.md#optional-remote-reranking) and the [Chinese/English evaluation](evaluation/reranking-evaluation.md).
 
@@ -311,7 +311,7 @@ Advanced users can route plugin summarization through a memsearch-managed API pr
 
 ```bash
 memsearch config set llm.providers.openai.type openai
-memsearch config set llm.providers.openai.model gpt-5-mini
+memsearch config set llm.providers.openai.model gpt-6-luna
 memsearch config set llm.providers.openai.api_key env:OPENAI_API_KEY
 memsearch config set plugins.codex.summarize.provider openai
 ```
@@ -532,7 +532,8 @@ async def agent_chat(user_input: str) -> str:
 
     # 2. Think — call LLM with memory context
     resp = llm.chat.completions.create(
-        model="gpt-5-mini",
+        model="gpt-6-luna",
+        reasoning_effort="none",
         messages=[
             {"role": "system", "content": f"You have these memories:\n{context}"},
             {"role": "user", "content": user_input},
